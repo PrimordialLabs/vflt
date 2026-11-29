@@ -211,8 +211,8 @@ pub fn apply(
             // Handing an item to whoever already holds it, at the same stage,
             // is a re-queue, not a hand-over: the origin stays, so a later
             // bounce still returns it to whoever sent it here.
-            let requeue = resting.as_ref() == Some(&target)
-                && stage.as_ref().map_or(true, |s| s == &st.stage);
+            let requeue =
+                resting.as_ref() == Some(&target) && stage.as_ref().is_none_or(|s| s == &st.stage);
             if !requeue {
                 st.origin = Some(Origin {
                     stage: st.stage.clone(),

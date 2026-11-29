@@ -644,15 +644,14 @@ fn control_plane_pause_hold_wake_snooze_and_overrides() {
 fn hooks_gate_before_after_and_spend_cap() {
     let c = Coll::lanes();
     let flag = c.tmp.path().join("gate-open");
-    let gate = format!(
-        "{} {}",
-        if cfg!(windows) {
-            "cmd /C if exist"
-        } else {
-            "test -e"
-        },
-        flag.display()
-    );
+    // The gate passes once the flag file exists. A bare `cmd /C if exist <file>`
+    // is a syntax error and exits 1 whatever is on disk, so the Windows form
+    // fails by name while the file is missing and otherwise falls through to 0.
+    let gate = if cfg!(windows) {
+        format!("cmd /C if not exist {} exit 1", flag.display())
+    } else {
+        format!("test -e {}", flag.display())
+    };
     c.profile(
         "lane",
         &format!("stages = [\"work\"]\n[hooks]\ngate = [{gate:?}]\n"),
@@ -744,8 +743,14 @@ fn batches_shared_workspaces_and_recovery() {
     assert_eq!(runs[0]["detail"]["batch"], 3);
     let env = std::fs::read_to_string(&env_out).unwrap();
     assert!(env.contains("EXTRA=from-profile"));
-    let cwd = std::fs::canonicalize(&shared).unwrap();
-    assert!(env.contains(&format!("CWD={}", cwd.display())), "{env}");
+    // On Windows canonicalize answers with a verbatim path (`\\?\C:\...`), and
+    // a process reports its working directory without that prefix.
+    let cwd = std::fs::canonicalize(&shared)
+        .unwrap()
+        .display()
+        .to_string();
+    let cwd = cwd.strip_prefix(r"\\?\").unwrap_or(&cwd);
+    assert!(env.contains(&format!("CWD={cwd}")), "{env}");
     // the shared checkout only gets what the agent writes; prompt files stay in scratch
     let names: Vec<String> = std::fs::read_dir(&shared)
         .unwrap()
