@@ -128,6 +128,19 @@ pub struct Collective {
     pub bounce_to: Stage,
     #[serde(default)]
     pub ids: IdStyle,
+    /// The runners this board's turns may use, by name. Empty: any. An agent
+    /// whose profile (or `--runner`) names another is refused before it
+    /// claims anything, so work filed here never reaches a runner the board
+    /// did not choose.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runners: Vec<String>,
+    /// A command template every runner child is spawned through: a sandbox,
+    /// a container entry. Split like a hook, its argv comes first and the
+    /// runner's own follows; it sees the turn's environment (`VFLT_ITEM`,
+    /// `VFLT_WORKSPACE`, `VFLT_SCRATCH`, `VFLT_RUNNER`, ...) and decides what
+    /// the turn can reach. Hooks are not launched through it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launcher: Option<String>,
     #[serde(default)]
     pub store: StoreConfig,
 }
@@ -150,8 +163,15 @@ impl Collective {
             pipeline: Stage::default_pipeline(),
             bounce_to: default_bounce_to(),
             ids: IdStyle::Ulid,
+            runners: Vec::new(),
+            launcher: None,
             store: StoreConfig::default(),
         }
+    }
+
+    /// May this board's turns use the runner called `name`?
+    pub fn allows_runner(&self, name: &str) -> bool {
+        self.runners.is_empty() || self.runners.iter().any(|r| r == name)
     }
 
     pub fn load(path: &Path) -> Result<Self> {
@@ -220,6 +240,29 @@ mod tests {
         let back: Collective = toml::from_str(&text).unwrap();
         assert_eq!(c, back);
         assert!(text.contains("kind = \"file\""));
+    }
+
+    #[test]
+    fn a_board_names_the_runners_it_allows_and_its_launcher() {
+        let c = Collective::new("open");
+        assert!(c.allows_runner("claude") && c.allows_runner("anything"));
+        let text = toml::to_string_pretty(&c).unwrap();
+        assert!(!text.contains("runners") && !text.contains("launcher"));
+
+        let text = r#"
+name = "private"
+created = "2026-10-02T21:10:00Z"
+runners = ["local"]
+launcher = "jail --board private --"
+[store]
+kind = "sqlite"
+"#;
+        let c: Collective = toml::from_str(text).unwrap();
+        assert!(c.allows_runner("local"));
+        assert!(!c.allows_runner("claude"));
+        assert_eq!(c.launcher.as_deref(), Some("jail --board private --"));
+        let back: Collective = toml::from_str(&toml::to_string_pretty(&c).unwrap()).unwrap();
+        assert_eq!(c, back);
     }
 
     #[test]

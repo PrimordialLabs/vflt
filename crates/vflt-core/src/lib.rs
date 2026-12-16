@@ -20,7 +20,7 @@ pub mod types;
 pub use collective::{ClaimMode, Collective, IdStyle, StoreConfig, StoreKind};
 pub use error::{Error, Result};
 pub use file_store::FileStore;
-pub use profile::{Budget, Classifier, PermissionMode, Policy, Profile};
+pub use profile::{Budget, Claims, Classifier, PermissionMode, Policy, Profile};
 pub use selection::{select_batch, select_next, Picking};
 pub use sqlite_store::SqliteStore;
 pub use store::{init_store, open_store, Store};

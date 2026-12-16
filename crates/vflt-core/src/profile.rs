@@ -195,6 +195,25 @@ impl Hooks {
     }
 }
 
+/// Which pending work a profile's agents take.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Claims {
+    /// Whatever the collective's claim mode allows.
+    #[default]
+    Pool,
+    /// Only work routed to the agent or to the profile by name, whatever the
+    /// claim mode: a specialist (a costlier model, an outside service) that
+    /// works what it is handed and never helps itself to the pool.
+    Assigned,
+}
+
+impl Claims {
+    fn is_pool(&self) -> bool {
+        *self == Claims::Pool
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Profile {
     pub name: String,
@@ -216,6 +235,9 @@ pub struct Profile {
     /// profile with no stages).
     #[serde(default)]
     pub cycle: String,
+    /// Which pending work to take: `pool` (the default) or `assigned`.
+    #[serde(default, skip_serializing_if = "Claims::is_pool")]
+    pub claims: Claims,
     /// Claim up to this many items into one turn.
     #[serde(default = "default_batch")]
     pub batch: u32,

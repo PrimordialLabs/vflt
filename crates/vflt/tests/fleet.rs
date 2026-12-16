@@ -1,7 +1,8 @@
 //! End-to-end tests for the fleet features: the sqlite store, sequential ids
 //! and the mirror, drafts, waits and bounces to origin, respond, flags, the
 //! inbox, the agent control plane, hooks, batches, hybrid cycles, shared
-//! workspaces, recovery, the fleet runner and cost accounting.
+//! workspaces, recovery, the fleet runner and cost accounting, runners a
+//! collective defines and allows, its launcher, and assigned-only profiles.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -921,4 +922,158 @@ fn sigterm_lets_the_running_turn_finish() {
         "a graceful stop leaves the control plane alone"
     );
     assert_eq!(a["status"], "offline");
+}
+
+/// Append lines to the board's `collective.toml`, ahead of its `[store]` table.
+fn configure(c: &Coll, lines: &str) {
+    let path = c.root.join("collective.toml");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let at = text.find("[store]").expect("a [store] table");
+    let text = format!("{}{lines}\n{}", &text[..at], &text[at..]);
+    std::fs::write(&path, text).unwrap();
+}
+
+fn fake_agent() -> String {
+    Path::new(FAKE_AGENT).to_string_lossy().replace('\\', "/")
+}
+
+#[test]
+fn a_collective_defines_and_allows_its_runners() {
+    let c = Coll::lanes();
+    // The board's own definition of `local`: a template here, an endpoint in
+    // real use. The profile only names it.
+    std::fs::write(
+        c.root.join("runners.toml"),
+        format!(
+            "[runners.local]\ncommand = \"\\\"{}\\\"\"\nmodel = \"served-here\"\nenv = {{ EXTRA = \"from-the-runner\" }}\n",
+            fake_agent()
+        ),
+    )
+    .unwrap();
+    for (name, runner) in [("worker", "local"), ("outsider", "claude")] {
+        std::fs::write(
+            c.root.join("profiles").join(format!("{name}.toml")),
+            format!("name = \"{name}\"\nrunner = \"{runner}\"\nstages = [\"work\"]\n"),
+        )
+        .unwrap();
+    }
+    configure(&c, "runners = [\"local\"]");
+
+    let id = c.add("lead", "stays here", "worker");
+    let env_out = c.tmp.path().join("env.txt");
+    let out = c.run_agent(
+        "w1",
+        "worker",
+        "complete",
+        &[("FAKE_AGENT_ENV_OUT", env_out.to_str().unwrap())],
+    );
+    ok(&out);
+    assert_eq!(c.show(&id)["status"], "done");
+    let env = std::fs::read_to_string(&env_out).unwrap();
+    assert!(env.contains("VFLT_RUNNER=local"), "{env}");
+    assert!(env.contains("VFLT_MODEL=served-here"), "{env}");
+    assert!(env.contains("EXTRA=from-the-runner"), "{env}");
+    assert!(env.contains("VFLT_SCRATCH="), "{env}");
+
+    // A profile naming a runner the board does not allow never starts, and
+    // neither does an agent told to use one on the command line.
+    let other = c.add("lead", "must not leave", "outsider");
+    let out = c.run_agent("o1", "outsider", "complete", &[]);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("does not allow runner `claude`"), "{err}");
+    assert_eq!(c.show(&other)["status"], "pending");
+    let out = c
+        .cmd()
+        .args([
+            "agent",
+            "run",
+            "--profile",
+            "worker",
+            "--once",
+            "--name",
+            "w2",
+            "--runner",
+            "claude",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+}
+
+#[test]
+fn a_collectives_launcher_fronts_every_turn() {
+    let c = Coll::lanes();
+    c.profile("worker", "stages = [\"work\"]");
+    let record = c.tmp.path().join("launched.txt");
+    configure(
+        &c,
+        &format!(
+            "launcher = \"\\\"{}\\\" --launch \\\"{}\\\" --\"",
+            fake_agent(),
+            record.to_string_lossy().replace('\\', "/")
+        ),
+    );
+    let id = c.add("lead", "fenced in", "worker");
+    ok(&c.run_agent("w1", "worker", "complete", &[]));
+    assert_eq!(c.show(&id)["status"], "done", "the turn ran through it");
+    let seen = std::fs::read_to_string(&record).unwrap();
+    let argv = seen.lines().next().unwrap();
+    assert!(
+        argv.starts_with("ARGV=") && argv.contains("fake-agent"),
+        "the runner's own argv follows the launcher's: {argv}"
+    );
+    for var in [
+        format!("VFLT_ITEM={id}"),
+        "VFLT_RUNNER=shell".to_string(),
+        "VFLT_SCRATCH=".to_string(),
+        "VFLT_WORKSPACE=".to_string(),
+        "VFLT_PROFILE=worker".to_string(),
+    ] {
+        assert!(seen.contains(&var), "launcher should see {var}: {seen}");
+    }
+
+    // A launcher that cannot be found stops the agent before it claims.
+    let c = Coll::lanes();
+    c.profile("worker", "stages = [\"work\"]");
+    configure(&c, "launcher = \"no-such-launcher-vflt --\"");
+    let id = c.add("lead", "never started", "worker");
+    let out = c.run_agent("w1", "worker", "complete", &[]);
+    assert!(!out.status.success());
+    assert_eq!(c.show(&id)["status"], "pending");
+}
+
+#[test]
+fn an_assigned_only_profile_takes_what_it_is_handed() {
+    let c = Coll::init(&[
+        "--store",
+        "sqlite",
+        "--ids",
+        "seq",
+        "--pipeline",
+        "work,done",
+    ]);
+    c.profile("worker", "stages = [\"work\"]");
+    c.profile("specialist", "stages = [\"work\"]\nclaims = \"assigned\"");
+    let pool = c.json(&[
+        "--as", "lead", "item", "add", "--title", "anyone", "--spec", "x",
+    ])["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // The board pulls from the pool, but the specialist does not.
+    ok(&c.run_agent("s1", "specialist", "complete", &[]));
+    assert_eq!(c.show(&pool)["status"], "pending");
+    // Handed to it by name, it works the item.
+    c.ok(&[
+        "--as",
+        "lead",
+        "item",
+        "handoff",
+        &pool,
+        "--to",
+        "specialist",
+    ]);
+    ok(&c.run_agent("s1", "specialist", "complete", &[]));
+    assert_eq!(c.show(&pool)["status"], "done");
 }

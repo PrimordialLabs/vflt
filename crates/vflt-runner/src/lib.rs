@@ -1,10 +1,18 @@
 //! vflt-runner: the `Runner` trait and the runners that ship with vflt.
 //!
 //! A runner executes one agent turn as a child process. `claude` (headless
-//! Claude Code) is the default; `shell`-style runners spawn any command
+//! Claude Code) is the default; `agy` (Antigravity) and `gemini` (Gemini CLI)
+//! drive Google's agents the same way; `shell`-style runners spawn any command
 //! template, split shlex-style and executed directly (never through a shell).
+//!
+//! A runner is named in a profile and defined in the registry (see
+//! `registry`): the same kind can be defined more than once, so `local` can
+//! be Claude Code pointed at a model served on this machine while `claude`
+//! stays the hosted one.
 
+pub mod agy;
 pub mod claude;
+pub mod gemini;
 pub mod process;
 pub mod registry;
 pub mod shell;
@@ -14,7 +22,9 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use vflt_core::profile::{Budget, Policy};
 
+pub use agy::AgyRunner;
 pub use claude::ClaudeRunner;
+pub use gemini::GeminiRunner;
 pub use registry::{Registry, RunnerConfig};
 pub use shell::ShellRunner;
 
@@ -52,6 +62,61 @@ pub struct RunRequest {
     pub log_path: Option<PathBuf>,
     /// Resume a prior session when the runner supports it.
     pub session: Option<String>,
+    /// A command the runner's child is spawned through (a sandbox, a
+    /// container entry): its argv comes first and the runner's own follows,
+    /// so the launcher decides what the turn can reach. Empty: spawn the
+    /// runner directly. It sees the turn's whole environment (`VFLT_*`).
+    pub launcher: Vec<String>,
+}
+
+impl RunRequest {
+    /// The argv to spawn for the runner's own `argv`: through the launcher
+    /// when the turn has one.
+    pub fn launched(&self, argv: Vec<String>) -> Vec<String> {
+        if self.launcher.is_empty() {
+            return argv;
+        }
+        let mut out = self.launcher.clone();
+        out.extend(argv);
+        out
+    }
+
+    /// The system prompt and the turn's prompt as one text, for runners that
+    /// take a single instruction.
+    pub fn joined_prompt(&self) -> String {
+        if self.system_prompt.trim().is_empty() {
+            return self.prompt.clone();
+        }
+        format!(
+            "{}\n\n---\n\n{}",
+            self.system_prompt.trim_end(),
+            self.prompt
+        )
+    }
+}
+
+/// The turn's environment with a runner's own on top: a name the runner sets
+/// replaces the turn's.
+pub(crate) fn overlay_env(
+    base: &[(String, String)],
+    over: &[(String, String)],
+) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = base
+        .iter()
+        .filter(|(k, _)| !over.iter().any(|(o, _)| o == k))
+        .cloned()
+        .collect();
+    out.extend(over.iter().cloned());
+    out
+}
+
+/// What an unmetered runner reports as its cost. Its turns are not billed,
+/// so there is no amount; but a turn that errored before the model said
+/// anything did no work, and reports exactly nothing, which is how the agent
+/// loop tells a broken runner (an endpoint that is down) from a turn that
+/// tried and failed.
+pub(crate) fn unmetered_cost(is_error: bool, said_anything: bool) -> Option<f64> {
+    (is_error && !said_anything).then_some(0.0)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -18,11 +18,39 @@
 //! * `snooze`: (cycle turn) snooze this agent, then exit
 //!
 //! With `FAKE_AGENT_ENV_OUT` set, the environment it saw is written there.
+//!
+//! Called as `fake-agent --launch <record> -- <argv...>` it is a launcher
+//! instead: it appends the argv it was handed and the `VFLT_*` environment to
+//! `<record>`, then runs that argv with its own stdin and exits as it does.
 
 use std::io::Read;
 use std::process::Command;
 
+/// Stand in for a sandbox: record what was launched, then launch it.
+fn launch(record: &str, argv: &[String]) -> ! {
+    let mut seen: Vec<String> = std::env::vars()
+        .filter(|(k, _)| k.starts_with("VFLT_"))
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect();
+    seen.sort();
+    let entry = format!("ARGV={}\n{}\n", argv.join(" "), seen.join("\n"));
+    let mut all = std::fs::read_to_string(record).unwrap_or_default();
+    all.push_str(&entry);
+    let _ = std::fs::write(record, all);
+    let status = Command::new(&argv[0])
+        .args(&argv[1..])
+        .status()
+        .unwrap_or_else(|e| panic!("fake-agent: failed to launch {}: {e}", argv[0]));
+    std::process::exit(status.code().unwrap_or(1));
+}
+
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--launch") {
+        let record = args.get(2).expect("--launch <record> -- <argv...>");
+        let rest = args.iter().position(|a| a == "--").expect("a `--`") + 1;
+        launch(record, &args[rest..]);
+    }
     let mut prompt = String::new();
     let _ = std::io::stdin().read_to_string(&mut prompt);
     let _ = std::fs::write("prompt-received.md", &prompt);
