@@ -407,9 +407,9 @@ pub fn run(ctx: &Ctx, opts: RunOptions) -> Result<()> {
         .runner
         .clone()
         .unwrap_or_else(|| profile.runner.clone());
-    let runner = Registry::load()
-        .unwrap_or_default()
-        .get(&runner_name, profile.runner_command.as_deref())?;
+    let coll = store.collective()?;
+    let runner = resolve_runner(&ctx.root, &coll, &runner_name, &profile)?;
+    launcher_argv(&coll)?;
     match runner.available()? {
         vflt_runner::Availability::Available { .. } => {}
         vflt_runner::Availability::Missing { reason } => {
@@ -906,15 +906,65 @@ fn run_with_heartbeat(a: &Agentry, runner: &dyn Runner, req: RunRequest) -> Resu
     })
 }
 
-fn runner_for(a: &Agentry, profile: &Profile) -> Result<Box<dyn Runner>> {
+/// The runner called `name` for a collective's turns: one the board allows,
+/// as the user's config and the board's own `runners.toml` define it.
+fn resolve_runner(
+    root: &Path,
+    coll: &vflt_core::Collective,
+    name: &str,
+    profile: &Profile,
+) -> Result<Box<dyn Runner>> {
+    if !coll.allows_runner(name) {
+        bail!(
+            "collective {} does not allow runner `{name}` (profile {}); it allows: {}",
+            coll.name,
+            profile.name,
+            coll.runners.join(", ")
+        );
+    }
+    Registry::load_for(root)?.get(name, profile.runner_command.as_deref())
+}
+
+/// The collective's launcher as argv: every runner child is spawned through
+/// it. Empty when the collective has none.
+fn launcher_argv(coll: &vflt_core::Collective) -> Result<Vec<String>> {
+    let Some(template) = coll.launcher.as_deref().filter(|l| !l.trim().is_empty()) else {
+        return Ok(Vec::new());
+    };
+    let mut argv = vflt_runner::shell::split_template(template)
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| {
+            anyhow!(
+                "collective {}: cannot parse launcher {template:?}",
+                coll.name
+            )
+        })?;
+    argv[0] =
+        which_program(&argv[0]).with_context(|| format!("collective {}: launcher", coll.name))?;
+    Ok(argv)
+}
+
+fn runner_for(
+    a: &Agentry,
+    coll: &vflt_core::Collective,
+    profile: &Profile,
+) -> Result<Box<dyn Runner>> {
     let name = a
         .opts
         .runner
         .clone()
         .unwrap_or_else(|| profile.runner.clone());
-    Registry::load()
-        .unwrap_or_default()
-        .get(&name, profile.runner_command.as_deref())
+    resolve_runner(&a.ctx.root, coll, &name, profile)
+}
+
+/// What a launcher needs to know about the turn beyond the item: where the
+/// turn's own files are, and which runner it is fronting.
+fn launch_env(env: &mut Vec<(String, String)>, scratch: &Path, runner: &dyn Runner) {
+    env.push((
+        "VFLT_SCRATCH".into(),
+        scratch.to_string_lossy().into_owned(),
+    ));
+    env.push(("VFLT_RUNNER".into(), runner.name().to_string()));
 }
 
 fn effective_budget(agent: &Agent, profile: &Profile) -> vflt_core::Budget {
@@ -1009,7 +1059,8 @@ fn item_turn(a: &Agentry, agent: &Agent, profile: &Profile, items: Vec<Item>) ->
     let full_items: Vec<Item> = with_notes.iter().map(|(i, _)| i.clone()).collect();
     let root = a.ctx.root.to_string_lossy().into_owned();
     let scratch = scratch_for(a, &ids[0]);
-    let runner = runner_for(a, profile)?;
+    let runner = runner_for(a, &coll, profile)?;
+    launch_env(&mut env, &scratch, runner.as_ref());
     let req = RunRequest {
         system_prompt: prompt::system_prompt(profile, &coll, &root, a.me.as_str(), &full_items),
         prompt: prompt::items_prompt(store, &coll, &with_notes, &ws.to_string_lossy()),
@@ -1022,6 +1073,7 @@ fn item_turn(a: &Agentry, agent: &Agent, profile: &Profile, items: Vec<Item>) ->
         env: env.clone(),
         log_path: Some(scratch.join("transcript.jsonl")),
         session: None,
+        launcher: launcher_argv(&coll)?,
     };
     let outcome = run_with_heartbeat(a, runner.as_ref(), req);
     let outcome = match outcome {
@@ -1312,9 +1364,10 @@ fn cycle_turn(
         &format!("_cycles/{}", a.me.as_str().replace(['/', '\\', ' '], "_")),
     );
     let root = a.ctx.root.to_string_lossy().into_owned();
-    let runner = runner_for(a, profile)?;
+    let runner = runner_for(a, &coll, profile)?;
     let mut env = base_env(a, profile);
     env.push(("VFLT_WORKSPACE".into(), ws.to_string_lossy().into_owned()));
+    launch_env(&mut env, &scratch, runner.as_ref());
     let _turn_tmp = turn_tmp(a, &coll.name, profile, &mut env);
     let req = RunRequest {
         system_prompt: prompt::system_prompt(profile, &coll, &root, a.me.as_str(), &[]),
@@ -1328,6 +1381,7 @@ fn cycle_turn(
         env,
         log_path: Some(scratch.join("transcript.jsonl")),
         session: None,
+        launcher: launcher_argv(&coll)?,
     };
     let o = run_with_heartbeat(a, runner.as_ref(), req)?;
     if runner_fault(&o) {

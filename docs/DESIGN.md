@@ -26,7 +26,11 @@ model, the tool policy and classifier hints, the budget, the workspace, hooks,
 batch size, and optionally a cycle.
 
 **Runner.** The thing that executes an agent turn. Headless Claude Code is
-the default. Runners are configurable per profile.
+the default; Antigravity and the Gemini CLI are driven the same way, and any
+command can be one. Runners are named per profile and defined by kind, so the
+same kind can be set up more than once (a hosted model, a local one). A
+collective says which runners its turns may use and may put a launcher in
+front of all of them.
 
 **Store.** The source of truth: git-tracked files, or sqlite (with an optional
 plain-file mirror). Other backends implement the same trait later.
@@ -88,6 +92,8 @@ by the trait's default methods with `#include` lines expanded.
 
 ```toml
 ids = "ulid"            # ulid | seq
+runners  = ["local"]    # the runners this board's turns may use (empty: any)
+launcher = "jail --"    # a command every runner child is spawned through
 [store]
 kind = "file"           # file | sqlite | turso | dynamodb | mysql | http
 root = "."
@@ -220,6 +226,7 @@ runner      = "claude"
 model       = ""
 cycle       = ""                 # empty: wake on work. "2h": also cycle turns when idle
 batch       = 1
+claims      = "pool"             # pool | assigned (only work routed to it by name)
 
 [policy]
 permission_mode  = "auto"
@@ -278,9 +285,28 @@ pub trait Runner: Send + Sync {
 }
 ```
 
+Runners are looked up by name in a registry. `claude`, `agy` and `gemini`
+are kinds that answer to their own names; `shell` runs the profile's
+`runner_command`. Any other name is a definition (`[runners.<name>]`: `kind`,
+`command` or `program` and `args`, `model`, `env`, `metered`), read from the
+user config and then from `runners.toml` at the collective root, whose
+definitions replace the user's of the same name. A runner outside the
+collective's `runners` list is refused when the agent starts.
+
+Each kind maps the request onto its own command line and folds its own
+event stream into a `RunOutcome`. `claude` maps the whole policy. `agy` and
+`gemini` map the permission mode, the model and the extra directories; they
+take a single instruction, so the two prompts are joined. A runner with no
+cost to report (`metered = false`, or a kind that reports none) reports
+exactly nothing when it errored before the model said anything, which is the
+agent loop's sign of a runner fault, and no cost otherwise.
+
 `RunRequest` carries the prompts, the workspace (`cwd`), a private scratch
-directory for prompt files, extra directories, the model, policy, budget and
-environment. Every launch gets `VFLT_COLLECTIVE`, `VFLT_AGENT`,
+directory for prompt files, extra directories, the model, policy, budget,
+environment, and the collective's **launcher**: an argv the runner's own is
+appended to, so a sandbox or a container entry decides what the turn can
+reach. The launcher sees the turn's environment, to which the loop adds
+`VFLT_SCRATCH` and `VFLT_RUNNER`. Hooks run outside it. Every launch gets `VFLT_COLLECTIVE`, `VFLT_AGENT`,
 `VFLT_PROFILE`, `VFLT_ITEM`, `VFLT_ITEMS`, `VFLT_WORKSPACE` and `VFLT_BIN`
 (the exact binary running the loop), so an agent's `vflt item ...` calls hit
 the same build. Children run in their own process group: an interrupt aimed at
@@ -299,7 +325,8 @@ after its gates pass and before it claims (status `waiting` while none is free).
    `stopped` → exit; `paused` → idle.
 3. Select up to `batch` claimable items: `pending`, unclaimed, stage handled
    by the profile, every dependency done or cancelled, assignee empty / the
-   agent / the profile name (by claim mode). Under a hold, skip items the
+   agent / the profile name (by claim mode; a profile with
+   `claims = "assigned"` takes only the last two). Under a hold, skip items the
    agent filed. Lowest priority number first, then oldest.
 4. Nothing selected: run a cycle turn if one is due, else idle.
 5. Something to do: run the `gate` hooks and check the daily spend cap; a
@@ -417,7 +444,7 @@ vflt/
 ├── crates/
 │   ├── vflt-core/             # types, machine, Store trait, file + sqlite stores,
 │   │                          # mirror, profiles, selection
-│   ├── vflt-runner/           # Runner trait, claude runner, shell runner, process
+│   ├── vflt-runner/           # Runner trait, registry, claude / agy / gemini / shell runners, process
 │   └── vflt/                  # CLI binary: commands, agent loop, fleet
 ├── profiles/                  # default profiles copied into a new collective
 ├── docs/DESIGN.md

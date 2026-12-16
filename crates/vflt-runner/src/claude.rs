@@ -7,21 +7,39 @@ use serde_json::{json, Value};
 use vflt_core::profile::Policy;
 
 use crate::process::{run_capture, tail};
-use crate::{Availability, PermissionDenial, RunOutcome, RunRequest, Runner};
+use crate::{
+    overlay_env, unmetered_cost, Availability, PermissionDenial, RunOutcome, RunRequest, Runner,
+};
 
 #[derive(Debug, Clone)]
 pub struct ClaudeRunner {
+    /// The name profiles use for it; `claude` unless the registry defines
+    /// another runner of this kind.
+    pub name: String,
     /// Program name or path; `claude` by default.
     pub program: String,
     /// Extra args appended verbatim (e.g. `--model`).
     pub extra_args: Vec<String>,
+    /// Environment for the child, over the turn's own. An endpoint and a
+    /// token here point Claude Code at another server speaking the same
+    /// protocol (a model served on this machine, a gateway).
+    pub env: Vec<(String, String)>,
+    /// The model when neither the agent nor the profile names one.
+    pub default_model: Option<String>,
+    /// False when turns are not billed (a local model): the reported cost
+    /// means nothing then, and is dropped.
+    pub metered: bool,
 }
 
 impl Default for ClaudeRunner {
     fn default() -> Self {
         ClaudeRunner {
+            name: "claude".to_string(),
             program: "claude".to_string(),
             extra_args: vec![],
+            env: vec![],
+            default_model: None,
+            metered: true,
         }
     }
 }
@@ -72,7 +90,12 @@ impl ClaudeRunner {
             "--max-turns".into(),
             req.budget.max_turns.to_string(),
         ];
-        if let Some(m) = req.model.as_deref().filter(|m| !m.trim().is_empty()) {
+        let model = req
+            .model
+            .as_deref()
+            .or(self.default_model.as_deref())
+            .filter(|m| !m.trim().is_empty());
+        if let Some(m) = model {
             a.push("--model".into());
             a.push(m.to_string());
         }
@@ -111,7 +134,7 @@ impl ClaudeRunner {
 
 impl Runner for ClaudeRunner {
     fn name(&self) -> &str {
-        "claude"
+        &self.name
     }
 
     fn available(&self) -> Result<Availability> {
@@ -137,6 +160,8 @@ impl Runner for ClaudeRunner {
             .unwrap_or_else(|_| self.program.clone());
         let mut argv = vec![program];
         argv.extend(self.argv(&req, &sys_path));
+        let argv = req.launched(argv);
+        let env = overlay_env(&req.env, &self.env);
 
         let mut log = match &req.log_path {
             Some(p) => {
@@ -154,7 +179,7 @@ impl Runner for ClaudeRunner {
         let captured = run_capture(
             &argv,
             &req.cwd,
-            &req.env,
+            &env,
             &req.prompt,
             req.budget.wall_clock(),
             |line| {
@@ -176,6 +201,9 @@ impl Runner for ClaudeRunner {
         }
         if captured.exit_code != 0 || captured.timed_out {
             outcome.is_error = true;
+        }
+        if !self.metered {
+            outcome.cost_usd = unmetered_cost(outcome.is_error, !assistant_lines.is_empty());
         }
         outcome.transcript_tail = tail(&assistant_lines, 60);
         Ok(outcome)
@@ -317,6 +345,7 @@ mod tests {
             env: vec![],
             log_path: None,
             session: None,
+            launcher: vec![],
         }
     }
 
@@ -360,6 +389,24 @@ mod tests {
         let a = r.argv(&q, std::path::Path::new("sys.md"));
         assert!(a.contains(&"--strict-mcp-config".to_string()));
         assert!(!a.contains(&"--mcp-config".to_string()));
+    }
+
+    #[test]
+    fn a_runner_of_this_kind_brings_its_own_model_and_name() {
+        let r = ClaudeRunner {
+            name: "local".into(),
+            default_model: Some("served-here".into()),
+            ..ClaudeRunner::default()
+        };
+        assert_eq!(r.name(), "local");
+        let mut q = req();
+        q.model = None;
+        let s = r.argv(&q, std::path::Path::new("sys.md")).join(" ");
+        assert!(s.contains("--model served-here"));
+        // The profile's or the agent's model still wins.
+        let s = r.argv(&req(), std::path::Path::new("sys.md")).join(" ");
+        assert!(s.contains("--model some-model"));
+        assert!(!s.contains("served-here"));
     }
 
     #[test]

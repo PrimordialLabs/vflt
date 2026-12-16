@@ -158,6 +158,7 @@ runner  = "claude"
 model   = ""         # runner's default; agents can override
 cycle   = ""         # "2h": also run a cycle turn when idle (see below)
 batch   = 1          # items per turn
+claims  = "pool"     # "assigned": only work routed to it by name, whatever the claim mode
 
 [policy]
 permission_mode  = "auto"
@@ -190,6 +191,12 @@ after  = ["scripts/lint-notes"]   # after the runner; failures become notes
 [env]
 EXTRA = "value"                   # for runners and hooks
 ```
+
+**Claims.** A profile normally takes whatever the collective's claim mode
+allows. With `claims = "assigned"` it takes only items handed to it or to one
+of its agents by name: a specialist (a costlier model, an outside service)
+that works what it is given and never helps itself to the pool. Two profiles
+can then share a stage, one for the pool and one for hand-offs.
 
 **Workspaces.** `item` (default) gives each item a private directory under
 `work/`. `shared` runs every turn in one existing directory, such as a
@@ -256,18 +263,76 @@ progress, the loop raises the item with the transcript tail as a note.
   in the profile. The prompt arrives on stdin; `VFLT_PROMPT_FILE`,
   `VFLT_SYSTEM_PROMPT_FILE`, `VFLT_COLLECTIVE`, `VFLT_ITEM`, `VFLT_ITEMS`,
   `VFLT_WORKSPACE`, `VFLT_AGENT` and `VFLT_MODEL` are set.
-- **custom**: name a command template once in the user config and refer to it
-  from any profile with `runner = "codex"`:
+- **`agy`**: headless Antigravity. `agy --output-format stream-json --mode
+  <mode> [--model M] --add-dir ... -p=<instruction>`. It takes one
+  instruction, so the system prompt and the turn's prompt go in together (by
+  file when long).
+- **`gemini`**: headless Gemini CLI. `gemini --output-format stream-json
+  --approval-mode <mode> [--model M] --prompt ...`, the prompts on stdin.
+- **defined runners**: any other name, or a built-in set up differently, is
+  a definition in the user config, referred to from a profile by name:
 
 ```toml
 # <config dir>/vflt/config.toml   (~/.config/vflt on Linux, ~/Library/Application Support/vflt on macOS, %APPDATA%\vflt on Windows)
-[runners.codex]
+[runners.codex]                 # a command template (kind `shell`)
 command = "codex exec --full-auto"
+
+[runners.local]                 # Claude Code against a model served on this machine
+kind    = "claude"
+model   = "glm-flash"           # used when neither the agent nor the profile names one
+metered = false                 # not billed: no cost is recorded, no spend cap applies
+env     = { ANTHROPIC_BASE_URL = "http://127.0.0.1:8080", ANTHROPIC_AUTH_TOKEN = "local" }
+
+[runners.architect]             # one Google model, by name
+kind  = "agy"
+model = "gemini-pro"
 ```
+
+  A definition has a `kind` (`claude`, `agy`, `gemini`, `shell`; `shell`
+  when it has a `command`), and optionally `program`, `args`, `model`, `env`
+  and `metered`. An unmetered runner that errors before its model says
+  anything is treated as a runner fault (released, backed off), the same as a
+  metered one that errors at zero cost.
+
+The permission mode maps onto each agent's own switch as far as it has one
+(`agy --mode`, `gemini --approval-mode`); tool lists and classifier rules are
+Claude Code's and have no counterpart there. A headless turn cannot answer a
+prompt, so `auto` means "do not ask" for those two: fence them with a
+launcher.
 
 Prompt files go to a private scratch directory per turn, never the
 workspace. Wall-clock budgets are enforced by killing the child. Runner cost
 is recorded on every run; `vflt cost` sums it by agent, day or item.
+
+### What a board lets run, and how
+
+Three settings belong to the collective, not to whoever starts an agent:
+
+```toml
+# collective.toml
+runners  = ["local"]                     # the only runners this board's turns may use
+launcher = "jail --board payments --"    # every runner child is spawned through this
+```
+
+```toml
+# runners.toml, beside collective.toml: this board's own definitions,
+# over the user's
+[runners.local]
+kind = "claude"
+env  = { ANTHROPIC_BASE_URL = "http://127.0.0.1:8080" }
+```
+
+- **`runners`**: an agent whose profile (or `--runner`) names a runner not
+  listed is refused before it claims anything. Empty: any runner.
+- **`runners.toml`**: definitions read after the user config, replacing a
+  definition of the same name, so `local` means the same thing on this board
+  whoever runs the agent.
+- **`launcher`**: a command template (split like a hook, never through a
+  shell) whose argv comes first, the runner's own after it: a sandbox, a
+  container entry. It sees the turn's whole environment, including
+  `VFLT_SCRATCH` (the turn's private directory, where prompt files are) and
+  `VFLT_RUNNER`, and decides what the turn can reach. Hooks are not launched
+  through it. A launcher that cannot be found stops the agent at startup.
 
 ## Store
 

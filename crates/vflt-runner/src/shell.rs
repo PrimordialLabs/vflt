@@ -7,12 +7,16 @@
 use anyhow::{bail, Context, Result};
 
 use crate::process::{run_capture, tail};
-use crate::{Availability, RunOutcome, RunRequest, Runner};
+use crate::{overlay_env, Availability, RunOutcome, RunRequest, Runner};
 
 #[derive(Debug, Clone)]
 pub struct ShellRunner {
     pub name: String,
     pub command: String,
+    /// Environment for the child, over the turn's own.
+    pub env: Vec<(String, String)>,
+    /// `VFLT_MODEL` when neither the agent nor the profile names a model.
+    pub default_model: Option<String>,
 }
 
 impl ShellRunner {
@@ -20,19 +24,13 @@ impl ShellRunner {
         ShellRunner {
             name: name.into(),
             command: command.into(),
+            env: vec![],
+            default_model: None,
         }
     }
 
-    /// Split the command template into argv without invoking a shell. POSIX
-    /// shell-style on Unix; on Windows, whitespace-separated with double or
-    /// single quotes and no backslash escapes, so `C:\path\agent.exe` survives.
     pub fn argv(&self) -> Result<Vec<String>> {
-        let split = if cfg!(windows) {
-            split_windows(&self.command)
-        } else {
-            shlex::split(&self.command)
-        };
-        let argv = split.with_context(|| {
+        let argv = split_template(&self.command).with_context(|| {
             format!(
                 "runner {}: cannot parse command template {:?}",
                 self.name, self.command
@@ -42,6 +40,18 @@ impl ShellRunner {
             bail!("runner {}: empty command template", self.name);
         }
         Ok(argv)
+    }
+}
+
+/// Split a command template into argv without invoking a shell. POSIX
+/// shell-style on Unix; on Windows, whitespace-separated with double or
+/// single quotes and no backslash escapes, so `C:\path\agent.exe` survives.
+/// `None` when a quote is left open.
+pub fn split_template(template: &str) -> Option<Vec<String>> {
+    if cfg!(windows) {
+        split_windows(template)
+    } else {
+        shlex::split(template)
     }
 }
 
@@ -127,9 +137,15 @@ impl Runner for ShellRunner {
             "VFLT_SYSTEM_PROMPT_FILE".into(),
             sys_path.to_string_lossy().into_owned(),
         ));
-        if let Some(m) = req.model.as_deref().filter(|m| !m.trim().is_empty()) {
+        let model = req
+            .model
+            .as_deref()
+            .or(self.default_model.as_deref())
+            .filter(|m| !m.trim().is_empty());
+        if let Some(m) = model {
             env.push(("VFLT_MODEL".into(), m.to_string()));
         }
+        let env = overlay_env(&env, &self.env);
 
         let mut argv = self.argv()?;
         if std::path::Path::new(&argv[0]).components().count() == 1 {
@@ -137,6 +153,7 @@ impl Runner for ShellRunner {
                 argv[0] = p.to_string_lossy().into_owned();
             }
         }
+        let argv = req.launched(argv);
         let mut log = match &req.log_path {
             Some(p) => {
                 if let Some(d) = p.parent() {

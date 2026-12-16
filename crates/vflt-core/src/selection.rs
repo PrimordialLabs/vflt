@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 
 use crate::collective::ClaimMode;
-use crate::profile::Profile;
+use crate::profile::{Claims, Profile};
 use crate::types::{ActorId, Item, ItemId, Status};
 
 /// How an agent is allowed to pick work right now.
@@ -75,6 +75,9 @@ fn assignee_ok(
     mode: ClaimMode,
 ) -> bool {
     let mine = routed_to(assignee, agent, profile);
+    if profile.claims == Claims::Assigned {
+        return mine;
+    }
     match mode {
         ClaimMode::Pull | ClaimMode::Both => assignee.is_none() || mine,
         ClaimMode::Delegated => mine,
@@ -204,6 +207,32 @@ mod tests {
             .cloned()
             .collect();
         assert!(select_next(&only_other, &p, &me, ClaimMode::Pull, none).is_none());
+    }
+
+    #[test]
+    fn a_profile_that_claims_assigned_work_leaves_the_pool_alone() {
+        let items = vec![
+            item("vf-pool", "code", 1, None, &[], 10),
+            item("vf-prof", "code", 70, Some("specialist"), &[], 10),
+            item("vf-mine", "code", 80, Some("spec-1"), &[], 10),
+        ];
+        let me = ActorId::from("spec-1");
+        let p = Profile::parse(
+            "name = \"specialist\"\nstages = [\"code\"]\nclaims = \"assigned\"\n",
+            "",
+        )
+        .unwrap();
+        let none = Picking::default();
+        for mode in [ClaimMode::Pull, ClaimMode::Both, ClaimMode::Delegated] {
+            let got: Vec<&str> = select_batch(&items, &p, &me, mode, none, 5)
+                .iter()
+                .map(|i| i.id().as_str())
+                .collect();
+            assert_eq!(got, vec!["vf-prof", "vf-mine"], "{mode:?}");
+        }
+        // The default still pulls from the pool.
+        assert_eq!(coder().claims, crate::profile::Claims::Pool);
+        assert!(!toml::to_string(&coder()).unwrap().contains("claims"));
     }
 
     #[test]
